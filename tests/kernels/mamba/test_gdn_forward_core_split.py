@@ -26,6 +26,7 @@ from vllm.model_executor.layers.mamba.gdn.olmo_gdn_linear_attn import (
     OlmoHybridGatedDeltaNetAttention,
 )
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+    _FI_GDN_PREFILL_CP_MIN_TOKENS,
     QwenGatedDeltaNetAttention,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
@@ -36,7 +37,10 @@ from vllm.third_party.flash_linear_attention.ops.index import (
 )
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.utils.torch_utils import set_default_torch_dtype
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+from vllm.v1.attention.backends.gdn_attn import (
+    GDNAttentionMetadata,
+    GDNAttentionMetadataBuilder,
+)
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 
@@ -261,6 +265,70 @@ def test_forward_core_split_matches_unified(
     torch.testing.assert_close(
         split_layer.kv_cache[1], unified_layer.kv_cache[1], atol=atol, rtol=rtol
     )
+
+
+@requires_flashinfer_gdn
+@pytest.mark.parametrize("delta,invariant", [(-1, False), (0, False), (0, True)])
+def test_flashinfer_prefill_warmup_matches_dispatch(
+    dist_init, workspace_init, monkeypatch, delta, invariant
+):
+    """Warm both outcomes of auto only if a serving batch can request it."""
+    import flashinfer.gdn_prefill
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", str(int(invariant)))
+    budget = _FI_GDN_PREFILL_CP_MIN_TOKENS + delta
+    cfg = _make_vllm_config("qwen", "flashinfer")
+    cfg.scheduler_config.max_num_batched_tokens = budget
+    cfg.cache_config.enable_prefix_caching = True
+    cfg.cache_config.mamba_block_size = 128
+    calls = []
+
+    def capture(**kw):
+        checkpoint = "none" if kw["state_checkpoints"] is None else "buffer"
+        if kw["checkpoint_state_indices"] is not None:
+            checkpoint = "slots"
+        reads = kw["state_indices"] is not None
+        writes = kw["output_state_indices"] is not None
+        calls.append((kw["use_cp"], reads, writes, checkpoint))
+        return kw["q"], kw["initial_state"]
+
+    monkeypatch.setattr(flashinfer.gdn_prefill, "chunk_gated_delta_rule", capture)
+    with set_current_vllm_config(cfg), torch.device("cuda"):
+        layer = QwenGatedDeltaNetAttention(cfg.model_config.hf_text_config, cfg, PREFIX)
+        x = torch.empty(1, layer.conv_dim, dtype=torch.bfloat16)
+        layer._warmup_prefill_kernels(x, 0)
+        warmed = set(calls)
+        calls.clear()
+
+        # One sequence without checkpoint slots can use CP at the cutoff.
+        meta = GDNAttentionMetadata(1, budget, 0, 0, 0, 0, budget)
+        meta.prefill_has_initial_state = torch.tensor([True])
+        meta.prefill_state_indices = torch.tensor([1], dtype=torch.int32)
+        meta.prefill_query_start_loc = torch.tensor([0, budget], dtype=torch.int32)
+        q = x.new_empty(1, budget, layer.num_k_heads, 128)
+        v = x.new_empty(1, budget, layer.num_v_heads, 128)
+        state = torch.empty(2, layer.num_v_heads, 128, 128)
+        layer._forward_flashinfer_prefill(
+            q,
+            q,
+            v,
+            v[..., 0],
+            v[..., 0],
+            meta,
+            ssm_state=state,
+            conv_state=x,
+            conv_input=None,
+            output=None,
+        )
+
+    (serving,) = calls
+    cp = delta == 0 and not invariant
+    assert serving == ("auto" if cp else False, True, not cp, "none")
+    expected = {(False, True, True, ckpt) for ckpt in ("none", "buffer", "slots")}
+    if cp:
+        for mode in ("auto", False):
+            expected.update((mode, True, False, ckpt) for ckpt in ("none", "buffer"))
+    assert warmed == expected
 
 
 @requires_flashinfer_gdn

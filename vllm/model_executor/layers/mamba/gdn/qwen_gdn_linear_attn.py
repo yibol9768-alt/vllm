@@ -287,6 +287,10 @@ FUSED_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 AITER_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)
 
 
+def _can_use_flashinfer_cp(num_tokens: int) -> bool:
+    return not envs.VLLM_BATCH_INVARIANT and num_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
+
+
 def supports_fused_mtp_decode() -> bool:
     """ROCm runs the Triton port; elsewhere the CUDA op must be built."""
     return current_platform.is_rocm() or hasattr(
@@ -1983,10 +1987,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         When the first real inference triggers the autotuner it OOMs
         because there is not enough memory left for benchmarking.
 
-        This method runs minimal forward passes through
-        `chunk_gated_delta_rule` with small dummy tensors to force
-        autotuning while GPU memory is still plentiful.  The autotuner
-        results are cached globally, so only the first layer incurs
+        This method runs the selected prefill backend on small dummy
+        tensors to force autotuning while GPU memory is still plentiful.
+        Results are cached globally, so only the first layer incurs
         actual benchmarking cost.
 
         All kernels including `chunk_fwd_kernel_o` now use a fixed
@@ -2066,23 +2069,25 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
 
         try:
-            self.chunk_gated_delta_rule(
-                q=q,
-                k=k,
-                v=v,
-                g=g,
-                beta=beta,
-                initial_state=state,
-                output_final_state=True,
-                cu_seqlens=cu_seqlens,
-                chunk_indices=chunk_indices,
-                chunk_offsets=chunk_offsets,
-                use_qk_l2norm_in_kernel=False,
-                aiter_prefill_metadata=aiter_prefill_metadata,
-            )
-            if self.gdn_prefill_backend == "flashinfer":
+            flashinfer = self.gdn_prefill_backend == "flashinfer"
+            if flashinfer:
                 self._warmup_flashinfer_prefill_variants(q, k, v, g, beta, state)
-            elif self._exports_checkpoints:
+            else:
+                self.chunk_gated_delta_rule(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g,
+                    beta=beta,
+                    initial_state=state,
+                    output_final_state=True,
+                    cu_seqlens=cu_seqlens,
+                    chunk_indices=chunk_indices,
+                    chunk_offsets=chunk_offsets,
+                    use_qk_l2norm_in_kernel=False,
+                    aiter_prefill_metadata=aiter_prefill_metadata,
+                )
+            if not flashinfer and self._exports_checkpoints:
                 # Storing checkpoints is a kernel variant of its own.
                 (checkpoint_state,) = current_workspace_manager().get_simultaneous(
                     self._checkpoint_buffer_spec
@@ -2149,7 +2154,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         sequences) and its regular route, each with and without checkpoint
         output. A single sequence under `use_cp="auto"` takes the CP route
         wherever the heuristic can pick it; `use_cp=False` forces the other,
-        which serving runs with and without separate write rows (see
+        which also covers auto falling back to the regular route. Only
+        CP-eligible batches can omit separate write rows (see
         _forward_flashinfer_prefill).
         """
         # g arrives in log space (from _warmup_prefill_kernels); FlashInfer
@@ -2168,12 +2174,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         checkpoint_cu_starts = torch.tensor([0, 1], device=q.device)
         # A one-slot pool, indexed like serving's int32 block-table slots.
         state_indices = torch.zeros(1, device=q.device, dtype=torch.int32)
+        max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
+        can_use_cp = _can_use_flashinfer_cp(max_tokens)
         for use_cp, write_indices, (state_checkpoints, slots) in itertools.product(
             ("auto", False), (None, state_indices), checkpoint_configs
         ):
             # Write rows rule out CP, and checkpoint slots come with them.
             if (use_cp and write_indices is not None) or (
-                write_indices is None and slots is not None
+                write_indices is None and (slots is not None or not can_use_cp)
             ):
                 continue
             has_checkpoint = state_checkpoints is not None
@@ -3071,8 +3079,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # tiles than SMs on every GPU, and never with checkpoint slots. Whether
         # it runs depends on what shares the step, so batch invariance skips it.
         use_cp = (
-            not envs.VLLM_BATCH_INVARIANT
-            and attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
+            _can_use_flashinfer_cp(attn_metadata.num_prefill_tokens)
             and attn_metadata.num_prefills * v.shape[-2]
             < current_platform.num_compute_units(v.device.index)
             and (plan is None or plan.slots is None)
